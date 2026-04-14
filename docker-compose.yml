@@ -1,0 +1,52 @@
+version: '3.9'
+
+services:
+  # ── Local PostgreSQL for development ─────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ai_companion
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Backend server ────────────────────────────────────────────────────────
+  server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PGHOST: postgres
+      NODE_ENV: production
+    ports:
+      - '${PORT:-8080}:8080'
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── Frontend (Nginx static) ───────────────────────────────────────────────
+  client:
+    build:
+      context: ./client
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      VITE_WS_URL: ws://localhost:8080
+    ports:
+      - '3000:80'
+    depends_on:
+      - server
+
+volumes:
+  postgres_data:

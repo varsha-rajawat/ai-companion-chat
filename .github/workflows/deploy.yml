@@ -1,0 +1,125 @@
+name: CI/CD — Build, Test & Deploy to EC2
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────
+  # 1. Lint & type-check both workspaces
+  # ─────────────────────────────────────────────────────────────────────────
+  ci:
+    name: CI (lint + typecheck)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: |
+            server/package-lock.json
+            client/package-lock.json
+
+      - name: Install server deps
+        working-directory: server
+        run: npm ci
+
+      - name: Install client deps
+        working-directory: client
+        run: npm ci
+
+      - name: Typecheck server
+        working-directory: server
+        run: npm run typecheck
+
+      - name: Typecheck client
+        working-directory: client
+        run: npm run typecheck
+
+      - name: Build server
+        working-directory: server
+        run: npm run build
+
+      - name: Build client
+        working-directory: client
+        env:
+          VITE_WS_URL: ${{ secrets.VITE_WS_URL }}
+        run: npm run build
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # 2. Deploy to EC2 (only on push to main, after CI passes)
+  # ─────────────────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to AWS EC2
+    needs: ci
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Write the private key to a temp file
+      - name: Configure SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
+
+      # rsync the project (excluding node_modules, dist, .git)
+      - name: Sync files to EC2
+        run: |
+          rsync -avz --delete \
+            --exclude='.git' \
+            --exclude='node_modules' \
+            --exclude='dist' \
+            --exclude='.env' \
+            -e "ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no" \
+            ./ ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}:~/ai-companion-chat/
+
+      # SSH in and run the deploy script
+      - name: Deploy on EC2
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+              -o StrictHostKeyChecking=no \
+              ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }} << 'ENDSSH'
+            set -e
+            cd ~/ai-companion-chat
+
+            echo "==> Installing server dependencies"
+            cd server && npm ci --omit=dev
+            npm run build
+            cd ..
+
+            echo "==> Installing client dependencies and building"
+            cd client && npm ci
+            VITE_WS_URL="${VITE_WS_URL}" npm run build
+            cd ..
+
+            echo "==> Running database migrations"
+            cd server && node dist/db/migrate.js
+            cd ..
+
+            echo "==> Restarting server with PM2"
+            pm2 restart ai-companion-server \
+              --update-env \
+              || pm2 start server/dist/index.js \
+                   --name ai-companion-server \
+                   --env production
+
+            pm2 save
+            echo "==> Deploy complete"
+          ENDSSH
+        env:
+          VITE_WS_URL: ${{ secrets.VITE_WS_URL }}
